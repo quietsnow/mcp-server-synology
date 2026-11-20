@@ -13,6 +13,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from paths import normalize_roots
+
 # Setup logger
 logger = logging.getLogger("synology-mcp")
 
@@ -110,6 +112,44 @@ class SynologyConfig:
         # don't need this. Read-only here; auto-login consumes it but does
         # not clear it (auto-login only runs once per process start today).
         self.synology_otp_code = os.getenv("SYNOLOGY_OTP_CODE")
+
+        # Audit trail (src/audit.py). On by default: it is the only per-call
+        # record readable without DSM admin rights, and a destructive call is
+        # refused when the trail cannot be written.
+        self.audit_enabled = os.getenv("MCP_AUDIT", "true").lower() != "false"
+        self.audit_log_path = os.getenv("MCP_AUDIT_LOG", "logs/audit.jsonl")
+        self.audit_log_max_bytes = int(os.getenv("MCP_AUDIT_MAX_BYTES", str(10 * 1024 * 1024)))
+        self.audit_log_keep = int(os.getenv("MCP_AUDIT_KEEP", "5"))
+
+        # Confirmation for destructive tools (src/confirm.py).
+        #   mrtr  — ask via the 2026-07-28 round-trip; unsupported clients refuse
+        #   off   — no confirmation (audit still records the call)
+        self.confirm_mode = os.getenv("MCP_CONFIRM", "mrtr").lower()
+        self.confirm_ttl_seconds = int(os.getenv("MCP_CONFIRM_TTL_SECONDS", "300"))
+        self.confirm_secret = os.getenv("MCP_CONFIRM_SECRET", "")
+        self.confirm_secret_file = os.getenv("MCP_CONFIRM_SECRET_FILE", "logs/.confirm-secret")
+
+        # Soft delete (src/trash.py). `auto` uses <share>/#trash when the share
+        # can host it and falls back to a normal delete when it cannot.
+        self.trash_mode = os.getenv("MCP_TRASH", "auto").lower()
+        self.trash_dir = os.getenv("MCP_TRASH_DIR", "#trash")
+
+        # Opt-in least privilege: which tools exist at all.
+        #   full           — every tool (default)
+        #   no_destructive — read-only + additive tools only
+        #   read_only      — read-only tools only
+        self.tool_profile = os.getenv("MCP_TOOL_PROFILE", "full").lower()
+
+        # Optional allow-list for File Station writes, shared by every NAS;
+        # empty means every share. A NAS entry overrides it with
+        # `filestation_write_paths`. Comma-separated so one env var stays
+        # readable in a compose file. Normalized at load so a malformed root
+        # aborts startup instead of silently widening access.
+        self.file_station_write_paths = normalize_roots(
+            part.strip()
+            for part in os.getenv("MCP_FILESTATION_WRITE_PATHS", "").split(",")
+            if part.strip()
+        )
 
     def _check_file_permissions(self, path: Path) -> bool:
         """Check if secrets file has safe permissions (0600 or stricter).
@@ -415,6 +455,30 @@ class SynologyConfig:
                         self.http_port = http_section["port"]
                     if "path" in http_section:
                         self.http_path = http_section["path"]
+                    # Audit trail is a security control, not just logging: a
+                    # destructive tool refuses to run when the trail is
+                    # unwritable, so `enabled` here means "enforce and record".
+                    audit_section = server_section.get("audit", {})
+                    if "enabled" in audit_section:
+                        self.audit_enabled = bool(audit_section["enabled"])
+                    if "path" in audit_section:
+                        self.audit_log_path = audit_section["path"]
+                    if "max_bytes" in audit_section:
+                        self.audit_log_max_bytes = int(audit_section["max_bytes"])
+                    if "keep" in audit_section:
+                        self.audit_log_keep = int(audit_section["keep"])
+                    confirm_section = server_section.get("confirm", {})
+                    if "mode" in confirm_section:
+                        self.confirm_mode = str(confirm_section["mode"]).lower()
+                    if "ttl_seconds" in confirm_section:
+                        self.confirm_ttl_seconds = int(confirm_section["ttl_seconds"])
+                    if "tool_profile" in server_section:
+                        self.tool_profile = str(server_section["tool_profile"]).lower()
+                    trash_section = server_section.get("trash", {})
+                    if "mode" in trash_section:
+                        self.trash_mode = str(trash_section["mode"]).lower()
+                    if "dir" in trash_section:
+                        self.trash_dir = trash_section["dir"]
 
                 # Load Synology NAS credentials
                 synology_section = data.get("synology", {})
@@ -527,12 +591,24 @@ class SynologyConfig:
                         )
                         nas_verify_ssl = self.verify_ssl
 
+                    nas_write_paths = nas_info.get("filestation_write_paths")
+                    if nas_write_paths is not None:
+                        if not isinstance(nas_write_paths, list):
+                            raise ValueError(
+                                f"synology.{nas_name}.filestation_write_paths must be "
+                                "a list of absolute paths"
+                            )
+                        nas_write_paths = normalize_roots(
+                            str(path) for path in nas_write_paths
+                        )
+
                     self.nas_configs[nas_name] = {
                         "base_url": base_url,
                         "username": username,
                         "password": password,
 
                         "verify_ssl": nas_verify_ssl,
+                        "filestation_write_paths": nas_write_paths,
                         "note": nas_info.get("note", ""),
                         "otp_code": otp_code,
                         "device_id": device_id,
@@ -558,6 +634,24 @@ class SynologyConfig:
     # ------------------------------------------------------------------
     # Public helpers
     # ------------------------------------------------------------------
+
+    def file_station_write_paths_for(self, base_url: str) -> tuple[str, ...]:
+        """File Station write allow-list for a NAS, by base URL.
+
+        A per-NAS `filestation_write_paths` entry wins; otherwise the global
+        `MCP_FILESTATION_WRITE_PATHS` applies. The global list is the useful
+        default for the single-NAS case, while multi-NAS deployments need
+        different trees per device.
+        """
+        target = self._normalize_base_url(base_url)
+        for cfg in self.nas_configs.values():
+            configured = cfg.get("base_url")
+            if configured and self._normalize_base_url(configured) == target:
+                paths = cfg.get("filestation_write_paths")
+                if paths is not None:
+                    return tuple(paths)
+                break
+        return self.file_station_write_paths
 
     def verify_ssl_for(self, base_url: str) -> bool:
         """Return the SSL verification policy for a NAS, by base URL.
