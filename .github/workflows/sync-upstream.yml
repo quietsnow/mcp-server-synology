@@ -20,6 +20,16 @@ jobs:
           git fetch upstream
           before=$(git rev-parse HEAD)
           git merge upstream/main --no-edit
+          # GITHUB_TOKEN can never push changes under .github/workflows, so keep
+          # our copies and flag upstream's workflow changes for a manual sync.
+          wf=$(git diff --name-only "$before" HEAD -- .github/workflows)
+          if [ -n "$wf" ]; then
+            echo "::warning::Upstream changed workflow files that were NOT synced (GITHUB_TOKEN cannot push workflows); copy them over by hand: $(echo $wf)"
+            added=$(git diff --name-only --diff-filter=A "$before" HEAD -- .github/workflows)
+            git checkout "$before" -- .github/workflows
+            if [ -n "$added" ]; then git rm -q $added; fi
+            git commit -q --amend --no-edit
+          fi
           git push
           if [ "$before" != "$(git rev-parse HEAD)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
       - name: Redeploy Portainer stack
