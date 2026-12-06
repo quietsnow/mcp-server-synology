@@ -108,10 +108,28 @@ class SynologyContainer:
         api: str,
         version: int,
         method: str,
-        **params: Any,
+        *,
+        session_retry: bool = True,
+        params: Optional[Dict[str, Any]] = None,
+        **extra: Any,
     ) -> Dict[str, Any]:
-        """Make a request to a Container Manager API."""
-        return self._api.post(api, method, version, params or None)
+        """Make a request to a Container Manager API.
+
+        `session_retry` reaches the shared client; see
+        `SynologyAPIClient.request` for why an expensive call opts out of the
+        transparent reissue after a session error.
+
+        A call site that already holds its parameters in a dict passes them as
+        `params=`; loose keyword arguments are merged on top. The dict is kept
+        out of `**extra` deliberately: a `dict[str, str]` unpacked into `**`
+        could carry a `session_retry` key, and a type checker cannot prove it
+        does not, so the two would collide.
+        """
+        merged: Dict[str, Any] = dict(params or {})
+        merged.update(extra)
+        return self._api.post(
+            api, method, version, merged or None, session_retry=session_retry
+        )
 
     def _container_name_request(self, method: str, name: str) -> Dict[str, Any]:
         """Call a name-based container method."""
@@ -126,11 +144,27 @@ class SynologyContainer:
     def list_containers(
         self, offset: int = 0, limit: int = -1, container_type: str = "all"
     ) -> Dict[str, Any]:
-        """List Container Manager containers."""
+        """List Container Manager containers.
+
+        An unbounded list (`limit=-1`) makes DSM regenerate Container Manager
+        profiles for every container it knows about, including ones created
+        outside Container Manager (see the README note). That cost is why such
+        a request is never reissued after a session error: the caller would do
+        the work twice. The session itself is still recovered, so the caller
+        gets the 106/107/119 back with a live session and can decide whether to
+        ask again.
+
+        The rule covers the container and image inventories, which scale with
+        the installation. `list_projects` and `list_networks` are small and
+        double as lookup helpers for write paths (`_project_id`, `get_network`),
+        where losing the retry would be a regression; `list_registries` is small
+        on its own. All three keep the retry.
+        """
         return self._make_request(
             self.container_api,
             self.container_version,
             "list",
+            session_retry=limit != -1,
             offset=str(offset),
             limit=str(limit),
             type=container_type,
@@ -255,7 +289,7 @@ class SynologyContainer:
                 self.project_version,
                 params,
             )
-        return self._make_request(self.project_api, self.project_version, method, **params)
+        return self._make_request(self.project_api, self.project_version, method, params=params)
 
     def _ensure_project_folder(self, share_path: str) -> Dict[str, Any]:
         """Create the project folder DSM requires before project creation."""
@@ -397,7 +431,7 @@ class SynologyContainer:
             ),
         }
 
-        result = self._make_request(self.project_api, self.project_version, "create", **params)
+        result = self._make_request(self.project_api, self.project_version, "create", params=params)
         if not result.get("success"):
             return result
         if not content:
@@ -429,7 +463,7 @@ class SynologyContainer:
         if service_portal_protocol is not None:
             params["service_portal_protocol"] = json.dumps(service_portal_protocol)
 
-        result = self._make_request(self.project_api, self.project_version, "update", **params)
+        result = self._make_request(self.project_api, self.project_version, "update", params=params)
         if not result.get("success"):
             return result
         # DSM echoes full docker-inspect output (Config.Env included) for each container
@@ -438,11 +472,20 @@ class SynologyContainer:
     def list_images(
         self, offset: int = 0, limit: int = -1, show_dsm: bool = False
     ) -> Dict[str, Any]:
-        """List Container Manager images."""
+        """List Container Manager images.
+
+        Same rule as `list_containers`: an unbounded list is a whole-inventory
+        call, so it is never reissued after a session error (the session is
+        still recovered). The profile regeneration documented in the README is
+        observed behaviour of the *container* list specifically; this one is
+        unbounded work of its own. `_image_by_name_tag`, and so `image_delete`,
+        goes through here with `limit=-1` and inherits the rule.
+        """
         return self._make_request(
             self.image_api,
             self.image_version,
             "list",
+            session_retry=limit != -1,
             offset=str(offset),
             limit=str(limit),
             show_dsm=json.dumps(show_dsm),
@@ -676,7 +719,7 @@ class SynologyContainer:
         if ip_range is not None:
             params["iprange"] = ip_range
 
-        return self._make_request(self.network_api, self.network_version, "create", **params)
+        return self._make_request(self.network_api, self.network_version, "create", params=params)
 
     def delete_network(self, name: str) -> Dict[str, Any]:
         """Delete a Container Manager network by name."""
@@ -709,7 +752,7 @@ class SynologyContainer:
             "offset": str(offset),
             "limit": str(limit),
         }
-        return self._make_request(self.container_log_api, self.container_version, "get", **params)
+        return self._make_request(self.container_log_api, self.container_version, "get", params=params)
 
     def get_container_resource(self, name: str) -> Dict[str, Any]:
         """Get real-time resource usage for a container."""

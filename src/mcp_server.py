@@ -42,7 +42,7 @@ from paths import (
 )
 from tool_policy import Risk, risk_for
 from tool_safety import fence_content
-from tools import ALL_TOOLS, LOGIN_TOOL, LOGOUT_TOOL
+from tools import ALL_TOOLS, DOMAINS, LOGIN_TOOL, LOGOUT_TOOL
 from tools._common import ToolSpec
 from trash import (
     TrashPolicy,
@@ -204,11 +204,30 @@ class SynologyMCPServer:
                 config.tool_profile, ", ".join(sorted(self._TOOL_PROFILES)),
             )
         self._withheld_tools = 0
+        self._withheld_by_domain = 0
         self.server = self._create_server()
         self._register_all_tools()
+        # Two filters withhold here and an operator needs to tell them apart:
+        # `MCP_TOOL_PROFILE=full` with a domain disabled would otherwise read
+        # as "full, N withheld", which contradicts what `full` means.
+        # The wording below is pinned in several places, so changing it is not
+        # local: .github/workflows/docker-ci.yml greps "<N> tools registered"
+        # from the container's log output to confirm the image CMD got this
+        # far -- note the line goes to stderr, since setup_logging's
+        # basicConfig names no stream, and the CI step only sees it because it
+        # merges streams with 2>&1; tests/test_tool_profile.py selects the
+        # record on the same substring and then asserts the
+        # "(N by profile, N by MCP_DISABLED_TOOL_DOMAINS)" half, which caplog
+        # raises to INFO itself and so survives a higher LOG_LEVEL; and README
+        # documents the split. Only the CI grep depends on the line being
+        # emitted at all.
         logger.info(
-            "Tool profile %s: %d tools registered, %d withheld",
-            self.tool_profile, len(self._tool_registry), self._withheld_tools,
+            "Tool profile %s: %d tools registered, %d withheld (%d by profile, %d by MCP_DISABLED_TOOL_DOMAINS)",
+            self.tool_profile,
+            len(self._tool_registry),
+            self._withheld_tools,
+            self._withheld_tools - self._withheld_by_domain,
+            self._withheld_by_domain,
         )
 
     def _create_server(self) -> Server:
@@ -278,9 +297,12 @@ class SynologyMCPServer:
         {"create_file", "copy_file", "move_file", "synology_set_user"}
     )
     # Class defaults so an instance built via __new__ (tests) still registers;
-    # __init__ overrides both from config.
+    # __init__ overrides these. Every counter _register_all_tools touches needs
+    # one, or a __new__-built server raises AttributeError instead of
+    # registering.
     tool_profile = "full"
     _withheld_tools = 0
+    _withheld_by_domain = 0
 
     def _profile_allows(self, spec: ToolSpec) -> bool:
         """Whether the active profile exposes this tool at all.
@@ -325,7 +347,10 @@ class SynologyMCPServer:
         tool = types.Tool(
             name=spec.name,
             description=description,
-            inputSchema=spec.schema,
+            # Field name, not the `inputSchema` wire alias: pydantic accepts
+            # both (populate_by_name), and only this one is visible to a type
+            # checker. The serialized output is identical either way.
+            input_schema=spec.schema,
             # Hints, not enforcement: a client may ignore them. The server's own
             # guards are risk_for() in _dispatch_tool and the audit pre-flight.
             # A copy per registration so one assignment cannot reclassify a bucket.
@@ -339,12 +364,44 @@ class SynologyMCPServer:
         Order is preserved from `tools.ALL_TOOLS` because it is what tools/list
         reports. Login/logout exist only when auto-login cannot establish a
         session; they are additive but exempt from profile filtering.
+
+        A domain named in `MCP_DISABLED_TOOL_DOMAINS` is withheld before the
+        profile filter runs, so it is absent from tools/list and uncallable.
         """
+        withheld = self._disabled_tool_names()
         for spec in ALL_TOOLS:
+            if spec.name in withheld:
+                self._withheld_tools += 1
+                self._withheld_by_domain += 1
+                continue
             self._register_tool(spec)
         if not config.auto_login or not config.has_synology_credentials():
             for spec in (LOGIN_TOOL, LOGOUT_TOOL):
+                if spec.name in withheld:
+                    self._withheld_tools += 1
+                    self._withheld_by_domain += 1
+                    continue
                 self._register_tool(spec)
+
+    def _disabled_tool_names(self) -> set:
+        """Names held by a disabled domain.
+
+        An unknown domain name is a configuration error, not a silently empty
+        filter: dropping the name would leave the domain exposed when the
+        operator asked for it to be withheld, and the typo would only surface
+        later as a surprise.
+        """
+        unknown = [d for d in config.disabled_tool_domains if d not in DOMAINS]
+        if unknown:
+            raise ValueError(
+                f"Unknown tool domain(s) in MCP_DISABLED_TOOL_DOMAINS: {', '.join(unknown)}. "
+                f"Valid domains: {', '.join(sorted(DOMAINS))}"
+            )
+        return {
+            spec.name
+            for domain in config.disabled_tool_domains
+            for spec in DOMAINS[domain]
+        }
 
     def _get_tool_definitions(self):
         """Get tool definitions from the registry."""
@@ -635,9 +692,9 @@ class SynologyMCPServer:
             logger.warning("No Synology credentials configured")
             return
 
-        nas_names = config.get_nas_names()
+        # A List[str] normally; [None] marks the legacy single-NAS .env case.
+        nas_names: list[Optional[str]] = list(config.get_nas_names())
         if not nas_names:
-            # Legacy single-NAS from .env
             nas_names = [None]
 
         success_count = 0
@@ -880,14 +937,14 @@ class SynologyMCPServer:
         try:
             tool, handler = self._tool_registry[name]
         except KeyError:
-            self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, 0.0)
+            self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None)
             raise ValueError(f"Unknown tool: {name}")
         if name in self._STRICT_ARG_TOOLS:
             refusal = self._reject_undeclared_arguments(name, arguments)
             if refusal:
                 self._record_audit(
                     name, arguments, "rejected_unknown_argument",
-                    risk_for(tool.annotations, name), 0.0,
+                    risk_for(tool.annotations, name), None,
                     error=refusal.get("error", {}).get("message", ""),
                 )
                 raise ToolFailureError(refusal)
@@ -897,7 +954,7 @@ class SynologyMCPServer:
             # An additive tool can escalate per call (overwrite=true). The
             # profile promises no destructive operations, so refuse before any
             # confirmation instead of letting an approved call through.
-            self._record_audit(name, arguments, "rejected_by_profile", risk, 0.0)
+            self._record_audit(name, arguments, "rejected_by_profile", risk, None)
             raise tool_failure(
                 "destructive_call_refused_by_profile",
                 f"'{name}' with these arguments is destructive, which tool profile "
@@ -916,14 +973,14 @@ class SynologyMCPServer:
                 code = exc.payload.get("error", {}).get("code", "")
                 if isinstance(code, str) and code.startswith("confirmation_"):
                     self._record_audit(
-                        name, arguments, code, risk, 0.0,
+                        name, arguments, code, risk, None,
                         error=exc.payload.get("error", {}).get("message", ""),
                         extra={"confirmation": code},
                     )
                 raise
             if isinstance(decision, types.InputRequiredResult):
                 self._record_audit(
-                    name, arguments, "confirmation_requested", risk, 0.0,
+                    name, arguments, "confirmation_requested", risk, None,
                     extra={"confirmation": "round-trip"},
                 )
                 return decision
@@ -940,7 +997,7 @@ class SynologyMCPServer:
                     tool=name,
                     arguments=arguments,
                     outcome="started",
-                    duration_ms=0.0,
+                    duration_ms=None,
                     risk=risk.value,
                     event="tool_intent",
                     extra={"confirmation": confirmation, "resolved_nas": target},
@@ -995,17 +1052,29 @@ class SynologyMCPServer:
         arguments: dict,
         outcome: str,
         risk: Risk,
-        started: float,
+        started: Optional[float],
         *,
         error: str = "",
         extra: Optional[dict] = None,
     ) -> None:
-        """Append one audit line. Never raises: see `AuditLog.record`."""
+        """Append one audit line. Never raises: see `AuditLog.record`.
+
+        `started` is the `time.perf_counter()` reading the duration is measured
+        from, or `None` for a refusal decided during validation, where there was
+        nothing to time. Passing `0.0` here used to record the monotonic clock's
+        absolute reading as the duration (issue #158); `None` records an
+        unmeasured duration as null.
+
+        `started` is taken after the confirmation round-trip, so a destructive
+        call's duration covers its execution and not the wait for consent.
+        """
         self.audit.record(
             tool=name,
             arguments=arguments or {},
             outcome=outcome,
-            duration_ms=(time.perf_counter() - started) * 1000,
+            duration_ms=(
+                (time.perf_counter() - started) * 1000 if started is not None else None
+            ),
             risk=risk.value,
             error=error,
             extra=extra,
@@ -1593,7 +1662,7 @@ class SynologyMCPServer:
             tool="delete",
             arguments={"path": path},
             outcome="soft" if placement.get("soft_delete") else "hard",
-            duration_ms=0.0,
+            duration_ms=None,
             risk=Risk.DESTRUCTIVE.value,
             event="delete_placement",
             extra={
