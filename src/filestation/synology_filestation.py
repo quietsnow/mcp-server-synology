@@ -3,6 +3,7 @@
 import base64
 import binascii
 import hashlib
+import io
 import json
 import logging
 import mimetypes
@@ -11,12 +12,92 @@ import posixpath
 import tempfile
 import time
 import unicodedata
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional
 
 import requests
 
+from utils.synology_api import SESSION_EXPIRED_CODES, scrub_secrets
+
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _session_hidden() -> Iterator[None]:
+    """Keep the session id out of request errors, whose message holds the URL.
+
+    It stays the same exception, so callers can still tell a timeout from an
+    HTTP error.
+    """
+    try:
+        yield
+    except requests.RequestException as exc:
+        exc.args = (scrub_secrets(exc),)
+        raise exc from None
+
+
+class _MultipartUpload:
+    """A multipart body that streams its file part.
+
+    `requests` builds a `files=` body in memory, which a multi-gigabyte upload
+    cannot afford. It sends an object with `read` and `__len__` piecewise, with a
+    Content-Length. DSM requires the file to be the last part.
+
+    `check` runs before every piece and stops the upload by raising. Because the
+    closing boundary is withheld until it has passed, DSM is then left with an
+    incomplete request and does not store the file. `sent` tells whether the
+    whole body was handed over, after which DSM may have stored it.
+    """
+
+    def __init__(
+        self,
+        fields: Dict[str, str],
+        filename: str,
+        source: BinaryIO,
+        size: int,
+        check: Callable[[], None],
+    ):
+        boundary = uuid.uuid4().hex
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        head = "".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
+            for key, value in fields.items()
+        )
+        head += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        )
+        self._head = io.BytesIO(head.encode("utf-8"))
+        self._tail = io.BytesIO(f"\r\n--{boundary}--\r\n".encode("ascii"))
+        self._source = source
+        self._remaining = size
+        self._check = check
+        self.sent = False
+        self._length = len(self._head.getvalue()) + size + len(self._tail.getvalue())
+
+    def __len__(self) -> int:
+        return self._length
+
+    def read(self, amount: int = -1) -> bytes:
+        if amount is None or amount < 0:
+            amount = self._length
+        if self.sent:
+            return b""  # urllib3 reads once more to find the end
+        self._check()
+        chunk = self._head.read(amount)
+        if chunk:
+            return chunk
+        if self._remaining:
+            chunk = self._source.read(min(amount, self._remaining))
+            if not chunk:
+                raise ValueError("Source file shrank during the upload")
+            self._remaining -= len(chunk)
+            return chunk
+        chunk = self._tail.read(amount)
+        self.sent = self._tail.tell() == len(self._tail.getvalue())
+        return chunk
 
 
 class SynologyFileStation:
@@ -24,6 +105,10 @@ class SynologyFileStation:
 
     DEFAULT_MAX_BYTES = 1024 * 1024
     MAX_CONTENT_BYTES = 8 * 1024 * 1024
+    # Seconds an upload may stall: while sending, or waiting for DSM's answer.
+    UPLOAD_TIMEOUT = 600
+    # Pauses before asking DSM again for the size of a file it just accepted.
+    UPLOAD_VERIFY_DELAYS = (2, 5, 10)
 
     def __init__(
         self,
@@ -68,8 +153,8 @@ class SynologyFileStation:
         except ImportError as exc:
             # Deferred to dodge a circular import; a real failure here (e.g. a
             # syntax error introduced in synology_auth) would otherwise silently
-            # leave the caller stuck on the 119. Log it so it's observable.
-            logger.warning("Cannot recover from DSM error 119 — auth module unavailable: %s", exc)
+            # leave the caller stuck on the error. Log it so it's observable.
+            logger.warning("Cannot recover from an expired DSM session — auth module unavailable: %s", exc)
             return False
         auth = get_auth_for_url(self.base_url)
         if auth is None or not auth.relogin(stale_session_id):
@@ -89,15 +174,15 @@ class SynologyFileStation:
     ) -> Dict[str, Any]:
         """Make a request to Synology API.
 
-        Recovers transparently from DSM error 119 ("SID not found") — returned
-        once the server-side session dies (idle expiry, or a DSM reboot which
-        drops every session). FileStation keeps its own SID, so it needs the
+        Recovers transparently from SESSION_EXPIRED_CODES — returned once the
+        server-side session dies (idle expiry, a duplicate login, or a DSM
+        reboot which drops every session). FileStation keeps its own SID, so it needs the
         same single-retry re-auth that SynologyAPIClient performs; otherwise the
         SID stays dead until the process is restarted.
         """
         data = self._send(api, version, method, use_post, params)
 
-        if not data.get("success") and data.get("error", {}).get("code") == 119:
+        if not data.get("success") and data.get("error", {}).get("code") in SESSION_EXPIRED_CODES:
             if self._relogin_and_refresh():
                 data = self._send(api, version, method, use_post, params)
 
@@ -134,23 +219,24 @@ class SynologyFileStation:
             **params,
         }
 
-        if use_post:
-            response = requests.post(
-                self.api_url,
-                data=request_params,
-                headers=self._csrf_headers(post=True),
-                verify=self.verify_ssl,
-                timeout=15,
-            )
-        else:
-            response = requests.get(
-                self.api_url,
-                params=request_params,
-                headers=self._csrf_headers(post=False) or None,
-                verify=self.verify_ssl,
-                timeout=15,
-            )
-        response.raise_for_status()
+        with _session_hidden():
+            if use_post:
+                response = requests.post(
+                    self.api_url,
+                    data=request_params,
+                    headers=self._csrf_headers(post=True),
+                    verify=self.verify_ssl,
+                    timeout=15,
+                )
+            else:
+                response = requests.get(
+                    self.api_url,
+                    params=request_params,
+                    headers=self._csrf_headers(post=False) or None,
+                    verify=self.verify_ssl,
+                    timeout=15,
+                )
+            response.raise_for_status()
 
         return response.json()
 
@@ -614,39 +700,19 @@ class SynologyFileStation:
             temp_file_path = temp_file.name
 
         try:
-            # Use context manager for session to prevent resource leak
-            with requests.Session() as session:
-                with open(temp_file_path, "rb") as payload:
-                    # Build URL with parameters
-                    url = f"{self.api_url}?api=SYNO.FileStation.Upload&version=2&method=upload&_sid={self.session_id}"
-
-                    # Create multipart data
-                    files = {"file": (filename, payload, media_type)}
-
-                    data = {
-                        "path": directory,
-                        "create_parents": "true",
-                        "overwrite": str(overwrite).lower(),
-                    }
-
-                    # Make the request — thread X-SYNO-TOKEN for DSM 7.3.2+ CSRF;
-                    # let requests set Content-Type with the multipart boundary.
-                    upload_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-                    response = session.post(
-                        url,
-                        files=files,
-                        data=data,
-                        headers=upload_headers,
-                        verify=self.verify_ssl,
-                        timeout=15,
-                    )
-                    response.raise_for_status()
-
-                    result = response.json()
-
-                    if not result.get("success"):
-                        error_code = result.get("error", {}).get("code", "unknown")
-                        raise Exception(f"Upload failed with error: {error_code}")
+            result = self._post_content(temp_file_path, directory, filename, media_type, overwrite)
+            # DSM refused the session before storing anything, so sending again is safe.
+            if (
+                not result.get("success")
+                and result.get("error", {}).get("code") in SESSION_EXPIRED_CODES
+                and self._relogin_and_refresh()
+            ):
+                result = self._post_content(
+                    temp_file_path, directory, filename, media_type, overwrite
+                )
+            if not result.get("success"):
+                error_code = result.get("error", {}).get("code", "unknown")
+                raise Exception(f"Upload failed with error: {error_code}")
 
             return {
                 "success": True,
@@ -664,6 +730,137 @@ class SynologyFileStation:
                 os.unlink(temp_file_path)
             except Exception:
                 pass  # Ignore cleanup errors
+
+    def _post_content(
+        self, source: str, directory: str, filename: str, media_type: str, overwrite: bool
+    ) -> Dict[str, Any]:
+        """Send one small file with the current session and return DSM's answer."""
+        url = (
+            f"{self.api_url}?api=SYNO.FileStation.Upload&version=2&method=upload"
+            f"&_sid={self.session_id}"
+        )
+        data = {
+            "path": directory,
+            "create_parents": "true",
+            "overwrite": str(overwrite).lower(),
+        }
+        # X-SYNO-TOKEN for DSM 7.3.2+ CSRF; requests sets Content-Type with the
+        # multipart boundary.
+        headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
+        with _session_hidden(), requests.Session() as session, open(source, "rb") as payload:
+            response = session.post(
+                url,
+                files={"file": (filename, payload, media_type)},
+                data=data,
+                headers=headers,
+                verify=self.verify_ssl,
+                timeout=15,
+            )
+            response.raise_for_status()
+            return response.json()
+
+    def upload_file(
+        self, source: BinaryIO, path: str, cancelled: Callable[[], bool] = lambda: False
+    ) -> Dict[str, Any]:
+        """Stream an open file to a new file on the NAS and verify its size."""
+        formatted_path = self._format_path(path)
+        directory, filename = posixpath.split(formatted_path)
+        # A multipart header cannot carry these unescaped, and DSM might store
+        # the escaped spelling: a file other than the one that was asked for.
+        if any(char in '"\\' or ord(char) < 32 or ord(char) == 127 for char in filename):
+            raise ValueError(
+                "Destination file name must not contain double quotes, backslashes "
+                "or control characters"
+            )
+
+        def state() -> tuple:
+            info = os.fstat(source.fileno())
+            return info.st_size, info.st_mtime_ns
+
+        before = state()
+        size = before[0]
+
+        def check() -> None:
+            if cancelled():
+                raise ValueError("Upload cancelled")
+            # The size alone misses a download into a preallocated file.
+            if state() != before:
+                raise ValueError("Source file changed during the upload")
+
+        # Saves sending gigabytes only to be refused. It also renews an expired
+        # session while there is no half-sent body to rewind.
+        if self._path_exists(formatted_path):
+            raise FileExistsError(f"Destination path already exists: {formatted_path}")
+
+        # `overwrite` is left out on purpose: DSM then fails on an existing file,
+        # where "false" would skip the upload and still report success.
+        body = _MultipartUpload(
+            {"path": directory, "create_parents": "true"}, filename, source, size, check
+        )
+        headers = {"Content-Type": body.content_type}
+        if self.syno_token:
+            headers["X-SYNO-TOKEN"] = self.syno_token
+        maybe_stored = f"{formatted_path} may be on the NAS; check it before retrying"
+        try:
+            response = requests.post(
+                self.api_url,
+                params={
+                    "api": "SYNO.FileStation.Upload",
+                    "version": "2",
+                    "method": "upload",
+                    "_sid": self.session_id,
+                },
+                data=body,
+                headers=headers,
+                verify=self.verify_ssl,
+                # urllib3 applies the connect timeout to sending the body too, so
+                # 15 seconds here would abort whenever the NAS pauses that long.
+                timeout=(self.UPLOAD_TIMEOUT, self.UPLOAD_TIMEOUT),
+                allow_redirects=False,  # the body cannot be sent twice
+            )
+        except requests.RequestException as exc:
+            # Its message contains the URL, and with it the session id.
+            hint = f"; {maybe_stored}" if body.sent else ""
+            raise IOError(f"Upload failed: {type(exc).__name__}{hint}") from None
+        if not 200 <= response.status_code < 300:
+            hint = f"; {maybe_stored}" if response.status_code >= 500 else ""
+            raise IOError(f"Upload failed with HTTP status {response.status_code}{hint}")
+        try:
+            result = response.json()
+        except ValueError:
+            raise IOError(f"DSM's answer to the upload is not JSON; {maybe_stored}") from None
+        if not result.get("success"):
+            error_code = result.get("error", {}).get("code", "unknown")
+            if error_code == 414:
+                raise FileExistsError(f"Destination path already exists: {formatted_path}")
+            raise Exception(f"Upload failed with error: {error_code}")
+
+        uploaded = self._uploaded_file_info(formatted_path, cancelled)
+        if uploaded.get("type") != "file" or uploaded.get("size") != size:
+            raise IOError(
+                f"Uploaded byte count does not match the source: {formatted_path} has "
+                f"{uploaded.get('size')} of {size} bytes; it was left on the NAS"
+            )
+        if state() != before:
+            raise ValueError(
+                "Source file changed during the upload, so the copy may be incomplete; "
+                f"{formatted_path} was left on the NAS"
+            )
+        return {"success": True, "path": formatted_path, "size": size}
+
+    def _uploaded_file_info(self, path: str, cancelled: Callable[[], bool]) -> Dict[str, Any]:
+        """Look up a file DSM just accepted, giving a busy NAS a few chances."""
+        for delay in (*self.UPLOAD_VERIFY_DELAYS, None):
+            try:
+                return self.get_file_info(path)
+            except Exception as exc:
+                if delay is None or cancelled():
+                    raise IOError(
+                        f"DSM accepted the upload, but {path} could not be verified "
+                        f"({exc}); check it before retrying"
+                    ) from None
+            time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def create_directory(
         self, folder_path: str, name: str, force_parent: bool = False
@@ -890,22 +1087,24 @@ class SynologyFileStation:
         # Use the download API and consume raw bytes. response.text is lossy for
         # binary data because requests decodes it before the MCP sees it.
         download_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-        response = requests.get(
-            f"{self.base_url}/webapi/entry.cgi",
-            params={
-                "api": "SYNO.FileStation.Download",
-                "version": "2",
-                "method": "download",
-                "path": formatted_path,
-                "_sid": self.session_id,
-            },
-            headers=download_headers,
-            verify=self.verify_ssl,
-            stream=True,
-            timeout=15,
-        )
+        with _session_hidden():
+            response = requests.get(
+                f"{self.base_url}/webapi/entry.cgi",
+                params={
+                    "api": "SYNO.FileStation.Download",
+                    "version": "2",
+                    "method": "download",
+                    "path": formatted_path,
+                    "_sid": self.session_id,
+                },
+                headers=download_headers,
+                verify=self.verify_ssl,
+                stream=True,
+                timeout=15,
+            )
         try:
-            response.raise_for_status()
+            with _session_hidden():
+                response.raise_for_status()
 
             # Check for API error in the headers (download API is special).
             if "application/json" in response.headers.get("Content-Type", ""):
@@ -974,6 +1173,10 @@ class SynologyFileStation:
         formatted_source = self._format_path(source_path)
         formatted_dest = self._format_path(destination_path)
 
+        if formatted_dest.startswith(formatted_source.rstrip("/") + "/"):
+            # Before the rename below, which would leave the source renamed.
+            raise ValueError(f"Cannot move {formatted_source} into itself: {formatted_dest}")
+
         # SYNO.FileStation.CopyMove takes `dest_folder_path` and cannot rename on
         # the way, so a destination ending in a new filename used to fail with
         # 1002/408. Honour the documented "full path with new name" form by
@@ -989,6 +1192,10 @@ class SynologyFileStation:
 
             if src_parent == dest_parent:
                 return self.rename_file(formatted_source, new_name)
+
+            # Before the rename below: a missing /homes/<name> would need a move
+            # into /homes, and refusing that later leaves the source renamed.
+            self._check_critical_path(dest_parent)
 
             # Same basename, different directory — plain move, no rename needed.
             # Without this guard, `staged` would equal `formatted_source` itself,
@@ -1007,7 +1214,14 @@ class SynologyFileStation:
             # destination; if that name is taken here, move first and rename after.
             staged = f"{src_parent}/{new_name}"
             if self._is_directory(staged) or self._path_exists(staged):
-                self._move_into_folder(formatted_source, dest_parent, overwrite)
+                if self._path_exists(f"{dest_parent}/{new_name}"):
+                    raise Exception(
+                        f"Cannot replace {dest_parent}/{new_name}: {staged} also exists. "
+                        "Rename the source first."
+                    )
+                # Never overwrite here: `overwrite` was meant for the requested
+                # name, not for a file that has the old one.
+                self._move_into_folder(formatted_source, dest_parent, False)
                 return self.rename_file(f"{dest_parent}/{src_name}", new_name)
 
             self.rename_file(formatted_source, new_name)

@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -22,6 +24,7 @@ from mcp.server.lowlevel import NotificationOptions
 from mcp.server.models import InitializationOptions
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams
 
+from api_keys import SCOPE_KEY, ApiKeyMiddleware, ApiKeyStore, Client, current_client
 from appportal import SynologyReverseProxy
 from audit import AuditLog, AuditUnavailableError, redact
 from auth import SynologyAuth
@@ -52,6 +55,7 @@ from trash import (
     trash_root_for,
 )
 from update import SynologySecurity, SynologyUpdate
+from upload_source import open_upload_source
 from usermanagement import SynologyUserManager
 
 # DSM's login codes, decoded. One table for both call sites (`_handle_login`
@@ -184,6 +188,10 @@ class SynologyMCPServer:
         # One id per process, so lines from a restarted server are still
         # attributable to a single run without relying on timestamps.
         self.run_id = uuid4().hex[:12]
+        # Uploads can take hours; in asyncio's shared pool a few would leave no
+        # thread for any other tool.
+        self._upload_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="upload")
+        self._uploads: set[tuple[str, str]] = set()
         self.audit = AuditLog(
             config.audit_log_path,
             enabled=config.audit_enabled,
@@ -205,6 +213,9 @@ class SynologyMCPServer:
             )
         self._withheld_tools = 0
         self._withheld_by_domain = 0
+        self.api_keys = ApiKeyStore(
+            config.data_dir / "api_keys.json", always_require=config.require_api_key
+        )
         self.server = self._create_server()
         self._register_all_tools()
         # Two filters withhold here and an operator needs to tell them apart:
@@ -242,11 +253,12 @@ class SynologyMCPServer:
         async def on_list_tools(
             ctx: ServerRequestContext, params: Optional[PaginatedRequestParams]
         ) -> ListToolsResult:
-            return ListToolsResult(tools=self._get_tool_definitions())
+            return ListToolsResult(tools=self._get_tool_definitions(self._client_of(ctx)))
 
         async def on_call_tool(
             ctx: ServerRequestContext, params: CallToolRequestParams
         ) -> CallToolResult | types.InputRequiredResult:
+            caller = current_client.set(self._client_of(ctx))
             try:
                 outcome = await self._dispatch_tool(
                     params.name, params.arguments or {}, ctx, params
@@ -277,6 +289,8 @@ class SynologyMCPServer:
                     content=[types.TextContent(type="text", text=f"Error executing {params.name}: {e!s}")],
                     is_error=True,
                 )
+            finally:
+                current_client.reset(caller)
 
         return Server(
             config.server_name,
@@ -304,26 +318,94 @@ class SynologyMCPServer:
     _withheld_tools = 0
     _withheld_by_domain = 0
 
-    def _profile_allows(self, spec: ToolSpec) -> bool:
-        """Whether the active profile exposes this tool at all.
+    @classmethod
+    def _profile_allows(
+        cls, profile: str, name: str, annotations: Optional[types.ToolAnnotations]
+    ) -> bool:
+        """Whether a profile exposes this tool at all.
 
-        Filtering happens at registration: a withheld tool is absent from
-        tools/list and cannot be called, stronger than a client-side deny list.
+        The server's own profile filters at registration: a withheld tool is
+        absent from tools/list and cannot be called, stronger than a client-side
+        deny list. An API key's profile filters again per request.
         """
-        if spec.name in self._SESSION_TOOLS:
+        if name in cls._SESSION_TOOLS or profile == "full":
             return True
-        if self.tool_profile == "full":
+        if annotations is None:
+            return False
+        if annotations.read_only_hint:
             return True
-        if spec.annotations.read_only_hint:
-            return True
-        return (
-            self.tool_profile == "no_destructive"
-            and spec.annotations.destructive_hint is False
-        )
+        return profile == "no_destructive" and annotations.destructive_hint is False
+
+    @staticmethod
+    def _client_of(ctx: ServerRequestContext) -> Optional[Client]:
+        """The API key behind a request, or None for an anonymous caller.
+
+        Every HTTP request passes ApiKeyMiddleware, which records its decision.
+        A request without that record is refused rather than taken as anonymous,
+        because anonymous access is unrestricted. Stdio has no HTTP request.
+        """
+        if ctx.request is None:
+            return None
+        try:
+            return ctx.request.scope[SCOPE_KEY]
+        except (AttributeError, KeyError):
+            raise PermissionError("request was not authenticated") from None
+
+    def _client_may_use(self, client: Client, tool: types.Tool) -> bool:
+        # Sessions are shared by every client: login can swap the account the
+        # others run under and logout cuts them off, so a limited key gets neither.
+        if tool.name in self._SESSION_TOOLS:
+            return client.nas is None and client.profile == "full"
+        return self._profile_allows(client.profile, tool.name, tool.annotations)
+
+    def _limit_to_client_nas(self, client: Client, tool: types.Tool, arguments: dict) -> dict:
+        """Pin a call to one of the NAS units the key may reach.
+
+        Returns arguments that name the NAS explicitly and carry no base_url, so
+        nothing later can resolve to a different one.
+        """
+        if client.nas is None or "nas_name" not in (tool.input_schema or {}).get("properties", {}):
+            return arguments
+        configured = {
+            name: str(config.get_synology_config(name)["base_url"]).rstrip("/")
+            for name in self._configured_nas_names()
+        }
+        # Sessions are per address. If a name outside the limit shares one, the
+        # call could run under that other account, so the address is off limits.
+        others = {url.lower() for name, url in configured.items() if name not in client.nas}
+        urls = {
+            name: url
+            for name, url in configured.items()
+            if name in client.nas and url.lower() not in others
+        }
+        name = arguments.get("nas_name")
+        base_url = arguments.get("base_url")
+        if not name and base_url:
+            matches = [n for n, url in urls.items() if url == str(base_url).rstrip("/")]
+            name = matches[0] if matches else base_url
+        elif not name and len(urls) == 1:
+            name = next(iter(urls))
+        if name not in urls:
+            allowed = ", ".join(sorted(urls)) or (
+                "none (not configured, or another entry uses the same address)"
+            )
+            raise tool_failure(
+                "nas_not_allowed",
+                f"This API key may only use these NAS units: {allowed}. "
+                + ("Pass one as nas_name." if not name else "Nothing was done."),
+            )
+        pinned = {key: value for key, value in arguments.items() if key != "base_url"}
+        return {**pinned, "nas_name": name}
+
+    @staticmethod
+    def _configured_nas_names() -> list[str]:
+        """Configured names; the single NAS from the environment is 'default'."""
+        names = config.get_nas_names()
+        return names or (["default"] if config.has_synology_credentials() else [])
 
     def _register_tool(self, spec: ToolSpec) -> None:
         """Register one declarative tool, resolving its handler."""
-        if not self._profile_allows(spec):
+        if not self._profile_allows(self.tool_profile, spec.name, spec.annotations):
             self._withheld_tools += 1
             return
         description = spec.description
@@ -374,6 +456,10 @@ class SynologyMCPServer:
                 self._withheld_tools += 1
                 self._withheld_by_domain += 1
                 continue
+            # Useless without a directory to read from, so it costs a client
+            # nothing in tools/list until the operator configures one.
+            if spec.name == "upload_file" and not config.upload_dir:
+                continue
             self._register_tool(spec)
         if not config.auto_login or not config.has_synology_credentials():
             for spec in (LOGIN_TOOL, LOGOUT_TOOL):
@@ -403,9 +489,13 @@ class SynologyMCPServer:
             for spec in DOMAINS[domain]
         }
 
-    def _get_tool_definitions(self):
-        """Get tool definitions from the registry."""
-        return [tool for tool, _ in self._tool_registry.values()]
+    def _get_tool_definitions(self, client: Optional[Client] = None):
+        """Get the tool definitions this caller may use."""
+        return [
+            tool
+            for tool, _ in self._tool_registry.values()
+            if client is None or self._client_may_use(client, tool)
+        ]
 
     def _session_lock(self, base_url: str) -> threading.RLock:
         """Return the shared re-entrant lock for one normalized NAS URL."""
@@ -861,7 +951,13 @@ class SynologyMCPServer:
         if config.confirm_mode == "off":
             return "none"
 
-        binding = {"arguments": arguments, "resolved_nas": target}
+        client = current_client.get()
+        binding = {
+            "arguments": arguments,
+            "resolved_nas": target,
+            # An approval given to one API key is not valid for another.
+            "client": client.id if client else None,
+        }
         responses = getattr(params, "input_responses", None) if params is not None else None
         state = getattr(params, "request_state", None) if params is not None else None
         if responses is not None and state:
@@ -939,6 +1035,23 @@ class SynologyMCPServer:
         except KeyError:
             self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None)
             raise ValueError(f"Unknown tool: {name}")
+        client = current_client.get()
+        if client is not None:
+            if not self._client_may_use(client, tool):
+                self._record_audit(
+                    name, arguments, "rejected_by_key", risk_for(tool.annotations, name), None
+                )
+                raise tool_failure(
+                    "tool_not_allowed", f"This API key ({client.profile}) may not use '{name}'"
+                )
+            try:
+                arguments = self._limit_to_client_nas(client, tool, arguments)
+            except ToolFailureError as exc:
+                self._record_audit(
+                    name, arguments, "rejected_by_key", risk_for(tool.annotations, name), None,
+                    error=str(exc),
+                )
+                raise
         if name in self._STRICT_ARG_TOOLS:
             refusal = self._reject_undeclared_arguments(name, arguments)
             if refusal:
@@ -950,7 +1063,12 @@ class SynologyMCPServer:
                 raise ToolFailureError(refusal)
 
         risk = risk_for(tool.annotations, name, arguments)
-        if risk is Risk.DESTRUCTIVE and self.tool_profile != "full":
+        restricted = [
+            profile
+            for profile in (self.tool_profile, client.profile if client else "full")
+            if profile != "full"
+        ]
+        if risk is Risk.DESTRUCTIVE and restricted:
             # An additive tool can escalate per call (overwrite=true). The
             # profile promises no destructive operations, so refuse before any
             # confirmation instead of letting an approved call through.
@@ -958,7 +1076,7 @@ class SynologyMCPServer:
             raise tool_failure(
                 "destructive_call_refused_by_profile",
                 f"'{name}' with these arguments is destructive, which tool profile "
-                f"'{self.tool_profile}' does not allow",
+                f"'{restricted[0]}' does not allow",
             )
         confirmation = "none"
         execution_arguments = arguments
@@ -1018,6 +1136,13 @@ class SynologyMCPServer:
                 if resolved != target:
                     raise self._confirmation_error(name, "NAS resolution changed after approval; retry with an explicit target.")
             result = await handler(execution_arguments)
+        except asyncio.CancelledError:
+            # Work already handed to a thread or to DSM may still take effect.
+            self._record_audit(
+                name, arguments, "cancelled", risk, started,
+                extra={"confirmation": confirmation},
+            )
+            raise
         except Exception as exc:
             self._record_audit(
                 name, arguments, "error", risk, started,
@@ -1374,6 +1499,9 @@ class SynologyMCPServer:
         status_info = []
 
         # Show configuration status
+        client = current_client.get()
+        if client is not None and client.nas is not None:
+            return self._limited_status(client)
         nas_names = config.get_nas_names()
         if nas_names:
             status_info.append(f"✓ Configured NAS units: {', '.join(nas_names)}")
@@ -1404,12 +1532,28 @@ class SynologyMCPServer:
 
         return [types.TextContent(type="text", text="\n".join(status_info))]
 
+    def _limited_status(self, client: Client) -> list[types.TextContent]:
+        """Status for a key limited to some NAS units; says nothing about others."""
+        lines = []
+        for name in self._configured_nas_names():
+            if name in (client.nas or ()):
+                url = str(config.get_synology_config(name)["base_url"]).rstrip("/")
+                state = "connected" if url in self.sessions else "not connected"
+                lines.append(f"• {name} ({url}): {state}")
+        text = "\n".join(lines) or "None of the NAS units this API key may use is configured"
+        return [types.TextContent(type="text", text=text)]
+
     async def _handle_list_nas(self, arguments: dict) -> list[types.TextContent]:
         """Handle listing configured NAS units from settings.json."""
         nas_list = []
 
         # Get NAS names from config
         nas_names = config.get_nas_names()
+        client = current_client.get()
+        if client is not None and client.nas is not None:
+            nas_names = [name for name in self._configured_nas_names() if name in client.nas]
+            if not nas_names:
+                return [types.TextContent(type="text", text="[]")]
 
         if not nas_names:
             # Fall back to .env if no settings.json
@@ -1569,6 +1713,37 @@ class SynologyMCPServer:
             types.TextContent(
                 type="text", text=f"Create file result: {json.dumps(result, indent=2)}"
             )
+        ]
+
+    async def _handle_upload_file(self, arguments: dict) -> list[types.TextContent]:
+        """Stream one file from the server's upload directory to the NAS."""
+        base_url = await self._base_url_for(arguments)
+        path = self._admit_write_args("upload_file", arguments, base_url)["path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
+
+        cancelled = threading.Event()
+
+        def upload() -> dict:
+            with open_upload_source(config.upload_dir, arguments["source"]) as source:
+                return filestation.upload_file(source, path, cancelled.is_set)
+
+        # A client that gave up waiting may retry while its first call still sends.
+        # Normalized as it will be sent: one name can be spelled in several ways.
+        target = (base_url, filestation._format_path(path))
+        if target in self._uploads:
+            raise ValueError(f"An upload to {path} is already running")
+        self._uploads.add(target)
+        future = self._upload_pool.submit(upload)
+        # Not `finally`: a cancelled call returns before its thread has stopped.
+        future.add_done_callback(lambda _: self._uploads.discard(target))
+        try:
+            result = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+        return [
+            types.TextContent(type="text", text=f"Upload result: {json.dumps(result, indent=2)}")
         ]
 
     async def _handle_create_directory(self, arguments: dict) -> list[types.TextContent]:
@@ -2531,6 +2706,15 @@ class SynologyMCPServer:
         elif config.debug:
             logger.debug(f"Configuration loaded: {config}")
 
+        # Raises on an unreadable key file: better no server than an open one.
+        if not self.api_keys.required:
+            logger.warning(
+                "HTTP requests need no API key: anything that can reach %s:%s can use every "
+                "tool. Create a key per client with 'python main.py keys add NAME', then run "
+                "'python main.py keys require on'.",
+                config.http_host, config.http_port,
+            )
+
         # Attempt auto-login if configured (this will raise exception on failure and stop server)
         logger.info("Attempting auto-login...")
         await self._auto_login_if_configured()
@@ -2574,7 +2758,7 @@ class SynologyMCPServer:
             )
             server = uvicorn.Server(
                 uvicorn.Config(
-                    app,
+                    ApiKeyMiddleware(app, self.api_keys),
                     host=config.http_host,
                     port=config.http_port,
                     log_level="info" if config.debug else "warning",
@@ -2695,6 +2879,11 @@ async def main():
 
 def cli():
     """Synchronous CLI entry point for 'synology-mcp' console script."""
+    if len(sys.argv) > 1:
+        from admin_cli import run
+
+        sys.exit(run(sys.argv[1:]))
+
     from config import config
 
     logging.basicConfig(
